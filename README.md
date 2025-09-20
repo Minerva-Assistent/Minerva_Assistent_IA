@@ -26,3 +26,4 @@ A inteligência artificial do Minerva não apenas ensina, mas também **aprende 
 
 O **Minerva** busca se tornar um **mentor digital inteligente**, guiando cada jovem em sua jornada de conhecimento com base em suas necessidades individuais.  
 
+[Aprenda mais aqui!](https://docs.google.com/document/d/1FeJ5KkiqWCZem4d5UMQ3dhzUCVMSg-9spYSsNGh1C1k/edit?usp=sharing)
