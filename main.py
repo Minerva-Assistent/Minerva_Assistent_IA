@@ -13,12 +13,19 @@ Make sure Ollama is running and accessible at the host configured in
 `ChatScreen.fetch_reply_helper`.
 """
 
+import base64
+import io
 import re
 import threading
 import time as t
+import wave
 from datetime import datetime
 
+import numpy as np
 import ollama
+import requests
+import sounddevice as sd
+from PIL import Image
 
 from kivy.app import App
 from kivy.clock import Clock
@@ -27,9 +34,56 @@ from kivy.properties import BooleanProperty, ListProperty, StringProperty
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.button import Button
 from kivy.uix.label import Label
+from kivy.uix.popup import Popup
 from kivy.uix.screenmanager import ScreenManager, Screen, FadeTransition
 from kivy.uix.scrollview import ScrollView
 from kivy.uix.widget import Widget
+
+# ---------------------------------------------------------------------------
+# Shared Ollama configuration
+# ---------------------------------------------------------------------------
+OLLAMA_HOST = "http://Luans_Notebook.local:11434"
+CHAT_MODEL = "minerva"
+VISION_MODEL = "qwen3-vl"  # run `ollama pull qwen3-vl` on the Ollama host beforehand
+
+# Vision inference can comfortably exceed 120s on modest hardware; give it
+# a generous ceiling so evaluation doesn't raise a ReadTimeout mid-request.
+VISION_REQUEST_TIMEOUT_SECONDS = 600
+
+EVALUATION_PROMPT_TEMPLATE = """Você é um professor de caligrafia solidário observando uma foto de \
+uma palavra escrita à mão em uma tela escura (traços claros sobre fundo preto).
+
+A palavra que o(a) estudante deveria escrever é: "{word}"
+
+Por favor:
+1. Confirme qual palavra você consegue ler na imagem (pode ser diferente da palavra-alvo, \
+caso tenha sido escrita de forma ilegível).
+2. Dê uma nota de 0 a 10 apenas para a LEGIBILIDADE da caligrafia (não para o estilo artístico), \
+onde 0 é totalmente ilegível e 10 é uma caligrafia perfeitamente clara, consistente e bem formada.
+3. Dê de 2 a 4 dicas curtas, concretas e encorajadoras para melhorar a legibilidade (ex: espaçamento \
+entre letras, tamanho consistente das letras, fechamento de loops, alinhamento na linha de base).
+
+Responda em texto simples, usando exatamente este formato:
+
+Texto detectado: <o que você leu>
+Nota: <n>/10
+Dicas:
+- <dica 1>
+- <dica 2>
+- <dica 3 (opcional)>
+"""
+
+# ---------------------------------------------------------------------------
+# Voice dictation configuration (faster-whisper server)
+# ---------------------------------------------------------------------------
+# Audio is recorded on-device (this app) and sent to a small HTTP server that
+# runs faster-whisper for transcription — see whisper_server.py. Only the
+# recorded audio and the resulting text cross the network; nothing is
+# transcribed on-device.
+VOICE_SERVER_URL = "http://Luans_Notebook.local:5005"
+VOICE_SAMPLE_RATE = 16000  # Hz — matches what Whisper expects internally
+VOICE_CHANNELS = 1
+VOICE_REQUEST_TIMEOUT_SECONDS = 120
 
 # ---------------------------------------------------------------------------
 # KV string – keeps all layout rules in one file without a separate .kv
@@ -230,6 +284,16 @@ KV = """
                 pos: self.pos
                 size: self.size
 
+        Button:
+            id: mic_button
+            text: '\U0001F3A4'
+            size_hint: None, None
+            size: dp(44), dp(44)
+            font_size: dp(18)
+            on_release: root.toggle_voice_recording()
+            background_color: (0.2, 0.2, 0.35, 1)
+            background_normal: ''
+
         TextInput:
             id: text_input
             hint_text: 'Digite sua mensagem…'
@@ -340,6 +404,14 @@ KV = """
             on_release: root.clear_canvas()
             background_color: (0.2, 0.2, 0.35, 1)
             background_normal: ''
+
+        Button:
+            id: evaluate_button
+            text: 'Avaliar'
+            font_size: dp(14)
+            on_release: root.evaluate_handwriting()
+            background_color: (0.196, 0.6, 0.196, 1)
+            background_normal: ''
 """
 
 # ---------------------------------------------------------------------------
@@ -391,6 +463,9 @@ class ChatScreen(Screen):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.conversation = []
+        self.is_recording = False
+        self._audio_frames = []
+        self._record_stream = None
 
     # ------------------------------------------------------------------
     # Message helpers
@@ -436,13 +511,126 @@ class ChatScreen(Screen):
         self.fetch_reply()
 
     # ------------------------------------------------------------------
+    # Voice dictation (recorded on-device, transcribed on the faster-whisper
+    # server — never processed locally)
+    # ------------------------------------------------------------------
+
+    def toggle_voice_recording(self):
+        if self.is_recording:
+            self._stop_recording_and_transcribe()
+        else:
+            self._start_recording()
+
+    def _start_recording(self):
+        try:
+            self._audio_frames = []
+
+            def _on_audio_block(indata, frames, time_info, status):
+                # Runs on PortAudio's own thread; just buffer the samples.
+                self._audio_frames.append(indata.copy())
+
+            self._record_stream = sd.InputStream(
+                samplerate=VOICE_SAMPLE_RATE,
+                channels=VOICE_CHANNELS,
+                dtype="int16",
+                callback=_on_audio_block,
+            )
+            self._record_stream.start()
+            self.is_recording = True
+            mic_button = self.ids.mic_button
+            mic_button.text = "\u23F9"  # ⏹ stop icon
+        except Exception as exc:
+            self.conversation.append(Message("system", f"Não foi possível acessar o microfone: {exc}"))
+            Clock.schedule_once(lambda dt: self.update_message_bubbles())
+
+    def _stop_recording_and_transcribe(self):
+        self.is_recording = False
+        mic_button = self.ids.mic_button
+
+        if self._record_stream is not None:
+            self._record_stream.stop()
+            self._record_stream.close()
+            self._record_stream = None
+
+        if not self._audio_frames:
+            mic_button.text = "\U0001F3A4"
+            return
+
+        audio_data = np.concatenate(self._audio_frames, axis=0)
+        self._audio_frames = []
+
+        mic_button.disabled = True
+        mic_button.text = "..."
+
+        threading.Thread(
+            target=self._transcribe_audio,
+            args=(audio_data,),
+            daemon=True,
+        ).start()
+
+    def _transcribe_audio(self, audio_data):
+        """Runs in a background thread: uploads the recording to the
+        faster-whisper server and schedules the UI update on the main thread."""
+        try:
+            wav_bytes = self._encode_wav(audio_data)
+            files = {"audio": ("recording.wav", wav_bytes, "audio/wav")}
+            response = requests.post(
+                f"{VOICE_SERVER_URL}/transcribe",
+                files=files,
+                timeout=VOICE_REQUEST_TIMEOUT_SECONDS,
+            )
+            response.raise_for_status()
+            text = response.json().get("text", "").strip()
+            error_text = None
+            if not text:
+                error_text = "Não entendi nenhuma fala nessa gravação. Tente novamente."
+        except requests.exceptions.ConnectionError:
+            text = None
+            error_text = (
+                f"Não foi possível conectar ao servidor de voz em {VOICE_SERVER_URL}.\n"
+                "Verifique se o whisper_server.py está rodando nesse endereço."
+            )
+        except requests.exceptions.Timeout:
+            text = None
+            error_text = "O servidor de voz demorou demais para responder. Tente uma gravação mais curta."
+        except Exception as exc:
+            text = None
+            error_text = f"Algo deu errado ao transcrever o áudio:\n{exc}"
+
+        Clock.schedule_once(lambda dt: self._on_transcription_result(text, error_text))
+
+    def _on_transcription_result(self, text, error_text):
+        mic_button = self.ids.mic_button
+        mic_button.disabled = False
+        mic_button.text = "\U0001F3A4"
+
+        if error_text:
+            self.conversation.append(Message("system", error_text))
+            self.update_message_bubbles()
+            return
+
+        # Dictation only: fill the text box so the user can review/edit
+        # before sending — never auto-sends on their behalf.
+        self.ids.text_input.text = text
+
+    @staticmethod
+    def _encode_wav(audio_data: "np.ndarray") -> bytes:
+        buffer = io.BytesIO()
+        with wave.open(buffer, "wb") as wf:
+            wf.setnchannels(VOICE_CHANNELS)
+            wf.setsampwidth(2)  # int16 -> 2 bytes per sample
+            wf.setframerate(VOICE_SAMPLE_RATE)
+            wf.writeframes(audio_data.tobytes())
+        return buffer.getvalue()
+
+    # ------------------------------------------------------------------
     # Ollama streaming reply
     # ------------------------------------------------------------------
 
     def fetch_reply(self):
         threading.Thread(
             target=self._fetch_reply_worker,
-            args=("minerva", "http://Luans_Notebook.local:11434"),
+            args=(CHAT_MODEL, OLLAMA_HOST),
             daemon=True,
         ).start()
 
@@ -460,6 +648,7 @@ class ChatScreen(Screen):
             full_response = ""
             for chunk in client.chat(model=model, messages=messages, stream=True):
                 token = chunk["message"]["content"]
+
                 print(token, end="", flush=True)
                 full_response += token
                 self.conversation[-1] = Message("assistant", full_response)
@@ -524,7 +713,7 @@ class ChatScreen(Screen):
 
         threading.Thread(
             target=self._fetch_matrix_word_worker,
-            args=("minerva", "http://Luans_Notebook.local:11434"),
+            args=(CHAT_MODEL, OLLAMA_HOST),
             daemon=True,
         ).start()
 
@@ -609,11 +798,25 @@ class PaintWidget(Widget):
             self.bg_rect = Rectangle(pos=self.pos, size=self.size)
         self.bind(pos=self._update_bg, size=self._update_bg)
 
+    def export_to_base64_png(self):
+        """Render the current canvas to an in-memory PNG and return base64 text."""
+        tmp_path = "._handwriting_capture.png"
+        self.export_to_png(tmp_path)
+        img = Image.open(tmp_path).convert("RGB")
+        buffer = io.BytesIO()
+        img.save(buffer, format="PNG")
+        return base64.b64encode(buffer.getvalue()).decode("utf-8")
+
 
 class DrawScreen(Screen):
     instruction_text = StringProperty("Escreva a palavra:")
 
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.matrix_word = None
+
     def set_matrix_word(self, word: str):
+        self.matrix_word = word
         self.instruction_text = f"Escreva a palavra:  [b]{word.upper()}[/b]"
         # Enable markup on the label so bold renders
         Clock.schedule_once(lambda dt: self._enable_markup())
@@ -630,6 +833,87 @@ class DrawScreen(Screen):
 
     def clear_canvas(self):
         self.ids.paint_widget.clear()
+
+    # ------------------------------------------------------------------
+    # Handwriting evaluation (qwen3-vl via Ollama)
+    # ------------------------------------------------------------------
+
+    def evaluate_handwriting(self):
+        if not self.matrix_word:
+            self._show_message("Nenhuma palavra definida", "Ainda não recebi a palavra da Minerva.")
+            return
+
+        evaluate_button = self.ids.evaluate_button
+        evaluate_button.disabled = True
+        evaluate_button.text = "Avaliando..."
+
+        image_b64 = self.ids.paint_widget.export_to_base64_png()
+        word = self.matrix_word
+
+        threading.Thread(
+            target=self._call_qwen_vl,
+            args=(image_b64, word),
+            daemon=True,
+        ).start()
+
+    def _call_qwen_vl(self, image_b64: str, word: str):
+        """Runs in a background thread; schedules the UI update on the main thread."""
+        try:
+            client = ollama.Client(host=OLLAMA_HOST, timeout=VISION_REQUEST_TIMEOUT_SECONDS)
+            prompt = EVALUATION_PROMPT_TEMPLATE.format(word=word)
+            response = client.chat(
+                model=VISION_MODEL,
+                messages=[
+                    {
+                        "role": "user",
+                        "content": prompt,
+                        "images": [image_b64],
+                    }
+                ],
+                stream=False,
+            )
+            result_text = response["message"]["content"].strip()
+            if not result_text:
+                result_text = "O modelo retornou uma resposta vazia. Tente novamente."
+        except ConnectionError:
+            result_text = (
+                f"Não foi possível conectar ao Ollama em {OLLAMA_HOST}.\n"
+                "Verifique se o servidor Ollama está rodando e se o modelo foi baixado com:\n"
+                f"  ollama pull {VISION_MODEL}"
+            )
+        except ollama.ResponseError as exc:
+            result_text = f"O Ollama retornou um erro: {exc.error}"
+        except Exception as exc:
+            result_text = f"Algo deu errado ao chamar {VISION_MODEL}:\n{exc}"
+
+        Clock.schedule_once(lambda dt: self._show_evaluation_result(result_text))
+
+    def _show_evaluation_result(self, result_text: str):
+        evaluate_button = self.ids.evaluate_button
+        evaluate_button.disabled = False
+        evaluate_button.text = "Avaliar"
+        self._show_message(f'Avaliação para "{self.matrix_word}"', result_text)
+
+    def _show_message(self, title: str, message: str):
+        content = BoxLayout(orientation="vertical", padding=10, spacing=10)
+        scroll = ScrollView()
+        label = Label(
+            text=message,
+            size_hint_y=None,
+            text_size=(380, None),
+            halign="left",
+            valign="top",
+        )
+        label.bind(texture_size=lambda inst, val: setattr(label, "height", val[1]))
+        scroll.add_widget(label)
+        content.add_widget(scroll)
+
+        close_btn = Button(text="Fechar", size_hint_y=None, height=40)
+        content.add_widget(close_btn)
+
+        popup = Popup(title=title, content=content, size_hint=(0.85, 0.7))
+        close_btn.bind(on_release=popup.dismiss)
+        popup.open()
 
 
 # ---------------------------------------------------------------------------
