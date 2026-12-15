@@ -38,6 +38,10 @@ from kivy.uix.popup import Popup
 from kivy.uix.screenmanager import ScreenManager, Screen, FadeTransition
 from kivy.uix.scrollview import ScrollView
 from kivy.uix.widget import Widget
+from speech import SpeechPlayer
+
+TTS_SERVER_URL = "http://Luans_Notebook.local:5006"
+speaker = SpeechPlayer(TTS_SERVER_URL)
 
 # ---------------------------------------------------------------------------
 # Shared Ollama configuration
@@ -285,6 +289,16 @@ KV = """
                 size: self.size
 
         Button:
+            id: speaker_button
+            text: '\U0001F50A'
+            size_hint: None, None
+            size: dp(44), dp(44)
+            font_size: dp(18)
+            on_release: root.toggle_speech()
+            background_color: (0.2, 0.2, 0.35, 1)
+            background_normal: ''          
+
+        Button:
             id: mic_button
             text: '\U0001F3A4'
             size_hint: None, None
@@ -500,6 +514,7 @@ class ChatScreen(Screen):
     # ------------------------------------------------------------------
 
     def send_user_message(self):
+        speaker.stop()
         text_input = self.ids.text_input
         raw = text_input.text.strip()
         if not raw:
@@ -522,6 +537,7 @@ class ChatScreen(Screen):
             self._start_recording()
 
     def _start_recording(self):
+        speaker.stop()
         try:
             self._audio_frames = []
 
@@ -734,6 +750,7 @@ class ChatScreen(Screen):
                 self.conversation[-1] = Message("assistant", full_response)
                 Clock.schedule_once(lambda dt: self.update_message_bubbles())
 
+            speaker.speak(full_response)
             self.minerva_is_answering = False
 
             # Strip to letters only and switch screens
@@ -750,6 +767,10 @@ class ChatScreen(Screen):
         draw_screen: DrawScreen = self.manager.get_screen("draw")
         draw_screen.set_matrix_word(matrix_word)
         self.manager.current = "draw"
+
+    def toggle_speech(self):
+        speaker.set_enabled(not speaker.enabled)
+        self.ids.speaker_button.text = "\U0001F50A" if speaker.enabled else "\U0001F507"
 
 
 # ---------------------------------------------------------------------------
@@ -893,6 +914,7 @@ class DrawScreen(Screen):
         evaluate_button.disabled = False
         evaluate_button.text = "Avaliar"
         self._show_message(f'Avaliação para "{self.matrix_word}"', result_text)
+        speaker.speak(result_text)
 
     def _show_message(self, title: str, message: str):
         content = BoxLayout(orientation="vertical", padding=10, spacing=10)
